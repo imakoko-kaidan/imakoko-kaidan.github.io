@@ -193,7 +193,7 @@ async function fetchIwakuAnchors(lat, lon) {
             .map(h => ({ title: h.title, sc: iwakuScore(h.title + " " + String(h.snippet || "").replace(/<[^>]+>/g, "")) }))
             .filter(h => h.sc >= 6)              // 「事故」1語だけの施設記事などを落とす
             .sort((a, b) => b.sc - a.sc)
-            .slice(0, 5);
+            .slice(0, 8);
         if (!hits.length) { Logger.info("いわく検索", "(該当なし)"); return anchors; }
         // 座標（距離）と本文（いわくの一節）を取りにいく
         const coord = await fetchJson(`https://ja.wikipedia.org/w/api.php?action=query&prop=coordinates&titles=${encodeURIComponent(hits.map(h => h.title).join("|"))}&format=json&origin=*`, 6000).catch(() => ({}));
@@ -202,11 +202,12 @@ async function fetchIwakuAnchors(lat, lon) {
             const c = p.coordinates && p.coordinates[0];
             if (c) distBy[p.title] = Math.round(haversine(lat, lon, c.lat, c.lon));
         });
-        const bodies = await Promise.all(hits.slice(0, 4).map(h =>
+        const bodies = await Promise.all(hits.slice(0, 6).map(h =>
             fetchJson(`https://ja.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1&titles=${encodeURIComponent(h.title)}&format=json&origin=*`, 6000)
                 .then(j => Object.values(j.query?.pages || {})[0]?.extract || "").catch(() => "")));
-        hits.slice(0, 4).forEach((h, i) => {
+        hits.slice(0, 6).forEach((h, i) => {
             const text = iwakuExcerpt(bodies[i]);
+            const head = String(bodies[i] || "").slice(0, 300);   // 記事冒頭の「題（よみ）」= 正しい読み
             const sc = iwakuScore(text);
             if (!text || sc < 8) return;          // 本文の一節が十分に濃いものだけ
             anchors.push({
@@ -217,6 +218,7 @@ async function fetchIwakuAnchors(lat, lon) {
                 iwaku: sc,                          // いわくの濃さ（大きいほど濃い）
                 priority: -1,
                 text,
+                head,
                 source: `Wikipedia: ${h.title}`,
                 url: `https://ja.wikipedia.org/wiki/${encodeURIComponent(h.title.replaceAll(" ", "_"))}`
             });
@@ -452,8 +454,17 @@ function skeletonWeights(pins) {
     return w;
 }
 
-function pickVariety(weights) {
-    const pick = (a) => a[Math.floor(Math.random() * a.length)];
+function pickVariety(weights, recent) {
+    // 2026-10-12: 直近の話で使ったもの（相手・場面・骨格・締め・怖さの種類・技）は、できるだけ避ける
+    const R = recent || {};
+    const avoid = (a, used) => { const u = new Set(used || []); const f = a.filter(x => !u.has(x)); return f.length ? f : a; };
+    const pick = (a, used) => { const b = avoid(a, used); return b[Math.floor(Math.random() * b.length)]; };
+    const pickW = (pairs, used) => {   // [[値, 重み], ...] を重みつきで（直近は避ける）
+        const u = new Set(used || []); let list = pairs.filter(([v]) => !u.has(v)); if (!list.length) list = pairs;
+        let r = Math.random() * list.reduce((t, [, w]) => t + w, 0);
+        for (const [v, w] of list) { if ((r -= w) < 0) return v; }
+        return list[list.length - 1][0];
+    };
     const pickWeighted = (a) => {
         if (!weights) return pick(a);
         const ws = a.map(x => (weights[x] != null ? weights[x] : 1));
@@ -467,7 +478,7 @@ function pickVariety(weights) {
         try { skeletons = require("./story_skeletons.js"); } catch (e) { skeletons = null; }
     }
     const structure = (skeletons && skeletons.length)
-        ? pickWeighted(skeletons)
+        ? pickWeighted(avoid(skeletons, R.skeletons))
         : "接近・追尾｜何かが少しずつ近づく";
     // 2026-10-10: 話を聞いた相手＝「その場所を知っていそうな人」。実話怪談として伝聞で語る
     const teller = pick([
@@ -476,7 +487,7 @@ function pickVariety(weights) {
         "夜勤明けの警備員", "銭湯で隣り合った常連客", "近くの床屋の主人", "長くこの区域を回っている新聞配達の人",
         "この町の出身だという知り合い", "郷土史を調べている人", "この町に越してきたばかりの友人", "宅配の配達員",
         "商店街の古い喫茶店のマスター", "深夜のコンビニで働く人"
-    ]);
+    ], R.tellers);
     // 2026-10-10: 体験の入口になる「誰にでも覚えのある身近な場面」（必須）
     const life = pick([
         "朝のゴミ出し", "深夜のコンビニ帰り", "子どもの保育園の送り迎え", "賃貸の内見", "宅配の再配達を待つ夜",
@@ -484,7 +495,7 @@ function pickVariety(weights) {
         "マンションのエレベーター", "深夜のコインランドリー", "犬の散歩", "オートロックのインターホン",
         "在宅勤務中のビデオ会議", "駐輪場に自転車を取りに行く", "集合ポストを開ける", "見守りカメラ・防犯カメラの映像",
         "引っ越しの荷解き", "夜の歯医者や病院の待合室", "残業帰りの最寄り駅"
-    ]);
+    ], R.lifes);
     // 怪異の「入口」=最初の違和感。音系に偏らないよう視覚・触覚・空間・時間系を厚めに。
     const entry = pick([
         "背後の視線・見られている感じ", "におい(土・水・線香・潮・雨)", "濡れ・急な冷たさ・温度の急変",
@@ -494,13 +505,25 @@ function pickVariety(weights) {
         "手触り・質感の異常(濡れ/ぬくもり/べたつき)", "写真や窓ガラスに映る像のズレ",
         "足音・歩数のわずかなズレ", "名を呼ばれる声"
     ]);
-    const ending = pick([
-        "読者の『今いる場所・今の時間帯』へ矛先を向けて断ち切る",
-        "怪異が語り手から読者の側へ移ったと、そっと示唆して終える",
-        "答えも正体も出さず、宙吊りのまま唐突に断つ",
-        "ひとつだけ静かに警告して、それ以上踏み込まず引く",
-        "「視えるかどうかは波長とタイミング」——読者が今そこにいる偶然を怪異にそっと結びつけ、言い切らず断つ(ファンキー中村の捉え方)"
-    ]);
+    // 2026-10-12: 締めの型。8話すべてが「いま、あなたの〜」で終わっていたため、読者への直接の呼びかけは一部だけに
+    const ending = pickW([
+        ["情報源の最後のひと言だけで終える（読者への呼びかけはしない）", 2],
+        ["話を聞かせてくれた情報源自身が、その話の当事者だった／まだ続いていると、最後にさりげなく明かして終える（読者への呼びかけはしない）", 2],
+        ["話を聞いた帰り道、私（蒐集家）に、説明のつかない小さな出来事が一つだけ起きて終える（読者への呼びかけはしない）", 1.5],
+        ["後日、その場所や人が今どうなっているかを一、二行だけ添えて、静かに終える（読者への呼びかけはしない）", 1.5],
+        ["答えも正体も出さず、宙吊りのまま唐突に断つ（読者への呼びかけはしない）", 1],
+        ["読者の『いま・ここ』へ、そっと矛先を向けて終える（この型のときだけ、読者に直接呼びかけてよい）", 1.5]
+    ], R.endings);
+    // 2026-10-12: 怖さの種類。★4は「幽霊を見せず、日常の仕組みが静かに壊れる不条理」だった → 多めに
+    const fearType = pickW([
+        ["不条理・存在の揺らぎ: 幽霊を出さない。日常の仕組み（記録・住所・予約・名簿・写真・地図・連絡先・時刻表など）が少しずつ食い違い、最後に“おかしいのは自分の側だった”と分かる", 3],
+        ["静かな不穏: はっきりした怪異は起きない。説明のつかない小さな事実が積み重なり、何も起きないまま不安だけが残る", 2],
+        ["接触: 何かが近づき、触れてくる。ただし首・濡れ・血・長い髪のようなありがちな像に頼らず、その土地と身近な場面に固有の感触で", 2],
+        ["伝播: その話を知った者・聞いた者に、同じことが起き始める（聞いた側も無関係ではない）", 1.5],
+        ["確かめるほど確かになる: 見たものを確かめる行為（写真・録画・数え直し・問い合わせ）が、かえって怪異を確かなものにしていく", 1.5]
+    ], R.fearTypes);
+    // 強い演出（画面が真っ暗になる等）は半分の話だけ（8話中5話・テスト6話すべてで使われていた）
+    const strongFx = Math.random() < 0.45;
     const tone = pick([
         "短文を多めに、息を詰めるリズムで",
         "説明をそぎ、体言止めと余白(空行)で間を作る",
@@ -526,7 +549,7 @@ function pickVariety(weights) {
         oneLink: ["伏線は張りすぎない。最後に一つだけ、前に出た何気ない細部が別の意味でつながる。残りは説明せず放っておく",
                   "序盤のさりげない一語（物・数・言葉）を、結末でもう一度だけ出す。意味は説明しない"]
     };
-    const craftKeys = Object.keys(CRAFTS).sort(() => Math.random() - 0.5);
+    const craftKeys = avoid(Object.keys(CRAFTS), R.crafts).sort(() => Math.random() - 0.5);
     const craftN = Math.random() < 0.25 ? 0 : (Math.random() < 0.67 ? 1 : 2);   // 0個25%・1個50%・2個25%
     const crafts = craftKeys.slice(0, craftN);
     const craftLines = crafts.map(k => `  - ${pick(CRAFTS[k])}`).join("\n");
@@ -536,13 +559,15 @@ function pickVariety(weights) {
 - 話を聞いた相手（情報源・鉄則0）: ${teller}（店名・実名は出さない）
 - 体験の入口になる身近な場面（必須・鉄則1の③）: ${life}
 - 怪異の入口は「${entry}」を軸にする（正体は明かさず、この感覚の“わずかなズレ”から立ち上げる）
+- **怖さの種類（この話の核）: ${fearType}**
 - 結末は: ${ending}
+- 強い演出: ${strongFx ? "決定的な一瞬に1回だけ使ってよい" : "**今回は使わない**（[VISUAL:BLACKOUT]/[VISUAL:BLINK]/[VISUAL:FLASH]/[VISUAL:SHAKE] を置かない）"}
 - 文体の色: ${tone}
 - 今回の禁じ手（使わない）: ${forbid}${crafts.length ? `
 - 今回の隠し味（怪談師の技。**この話に合うときだけ**使う。骨格や錨とぶつかるなら使わない）:
 ${craftLines}` : ""}`;
     // skeleton は評価集計のためにピンへ記録する(家族別に弱い骨格を炙り出す)。crafts も同様に記録
-    return { block, skeleton: structure, crafts, teller, life };
+    return { block, skeleton: structure, crafts, teller, life, ending, fearType, strongFx };
 }
 
 // 鉄則5: いわく（事件・事故・死・祟り）の扱い。テスト中は「ぼかさない」版（IWAKU_UNBLURRED）
@@ -558,7 +583,7 @@ const RULE5_UNBLURRED = `5. **いわく（祟り・処刑・事件・事故・�
 
 function buildPrompt(geo, anchors, now, extra) {
     const ex = extra || {};
-    const variety = pickVariety(ex.weights);   // { block, skeleton } を一度だけ確定し、骨格をピンへ記録する
+    const variety = pickVariety(ex.weights, ex.recent);   // { block, skeleton } を一度だけ確定し、骨格をピンへ記録する
     const anchorBlock = anchors.length
         ? anchors.map((a, i) => {
             // 自前スポットは座標を建物単位で指さず、エリア表記の解像度で語らせる(§4)
@@ -606,15 +631,16 @@ ${anchorBlock}
    - **冒頭1〜4行で、話の出どころ（情報源）と、それを聞いた場面を具体的に立てる**。情報源は下の【今回だけの語りの指定】の「話を聞いた相手」に従う（その場所を知っていそうな人）。
      例の型:「駅の裏で小さな店をやっている店主から聞いた話だ。閉店間際、客が私ひとりになったときだった。」「この町で長く車を流している運転手が、信号待ちのあいだにぽつりと言った。」
    - 情報源の**話し言葉を、短く1〜3か所だけ「」で引用**する（「あそこはね、夜は使わないほうがいいですよ」）。人の声が入ると実話になる。
-   - 店名・会社名・実名は出さない（「駅の裏の店」「この辺りの不動産屋」のように）。情報源の人物そのものに怪異を起こさない（話を聞かせてくれた人として置く）。
-   - **末尾**は、情報源の最後のひと言か、蒐集家の短い一文で、話をいま現地に立つ読者へそっと手渡して締める（言い切らず示唆）。
+   - 店名・会社名・実名は出さない（「駅の裏の店」「この辺りの不動産屋」のように）。情報源は基本的に「話を聞かせてくれた人」として置く（「結末」で当事者だったと明かす指定があるときだけ、最後にそれを匂わせてよい）。
+   - **末尾の締め方は【今回だけの語りの指定】の「結末」に従う**。その型が許すとき以外、読者に「あなた」と直接呼びかけない（毎回の呼びかけは手品の種明かしのように冷める）。
    - 枠の“機能”は毎回固定、“言葉”は毎回変える（同じ言い回しを反復しない）。
 1. **【構成｜実話怪談の型】** 次の要素で組む（順番は骨格に合わせて入れ替えてよい。ただし全部入れる）:
    ① **聞いた場面**: 誰から、どんな流れでこの話を聞いたか（鉄則0）。
    ② **土地の背景**: その場所にまつわるいわく・事件・噂・呪い・歴史を、情報源の口や蒐集家の補足として置く。**錨（事実）はここで使う**。全部を説明せず、気になる一片だけ。
    ③ **体験**: そこに住む・関わった人（情報源本人、またはその知り合い）が体験した恐怖。**体験は創作してよい**。必ず**誰にでも覚えのある身近な生活の場面**から始める（【今回だけの語りの指定】の「身近な場面」）。
    ④ **重なり**: 体験と土地の背景が、どこかで重なる（あとで知った・調べたら・言われてみれば）。説明はせず、聞き手が自分で気づく形で。
-   ⑤ **余韻**: その後に残ったもの（痕跡・習慣の変化・情報源の最後のひと言）と、読者の“いま・ここ”へのかすかな侵入。
+   ⑤ **余韻**: その後に残ったもの（痕跡・習慣の変化・情報源の最後のひと言）。締め方は「結末」の指定に従う。
+   - **怖さの種類**は【今回だけの語りの指定】に従う。同じ地域の話でも、毎回ちがう種類の怖さにする。首・濡れ・血・長い髪などの使い古された像には頼らない。
    - **伝聞は自然に**: 本文は体験者がその場にいるように過去形で言い切って進める。**文末の「〜そうです／〜だそうです／〜とのことです」は禁止**。伝聞をにじませたいときは情報源のセリフで行う。
    - **話したくなる一点を必ず作る**: 一行で言い直せる、忘れられない像・決まりごと・数・言葉を一つ（例: 「あの坂では、名前を呼ばれても返事をしてはいけない」「数えると、いつも一段多い」）。話の芯に置き、最後にもう一度だけ響かせる。
    - どの型でも結果的に読者の現在地と符合させる(指摘でなく符合)。
@@ -632,12 +658,12 @@ ${IWAKU_UNBLURRED ? RULE5_UNBLURRED : RULE5_BLURRED}
    - **見切れない曖昧さを残す**: 怪異も語り手も土地を完全には把握していない。「この辺りに、古い水場のようなものが…ありませんか」のように、わからなさ・言いよどみを残す(全部を見通したように書かない)。
 6. 体験の運び: 身近な日常→微かな違和感→理不尽な接近→手遅れ（鉄則1の③の中で）。
    - **怖さは"わずかなズレ"から作る**: 数がひとつ多い、影がひとつ足りない、音が半拍ずれる、いつもと同じはずの道がどこか違う——説明・正体・理由は書かない。読者の身体感覚に近い小さな異常ほど効く。
-   - **結末＝余韻の設計**: 最後の2〜3行で、語りの怪異を読者の『今いる場所・今の時間帯・身体』へそっと侵入させ、言い切らずに断ち切る。読み終えて顔を上げたとき、読者の現実が一段ズレて見えるように。オチを説明して回収しない。怖いのは「読後にまだ続いている」感覚。
-7. 文中に {{TIME}} と書くと、読者が読んでいる「時間帯」の言葉(例: 昼下がり/夕暮れどき/宵/真夜中)に置換される。**分刻みの時刻ではない**ので、「{{TIME}}のことでした」「ちょうど{{TIME}}の頃」のように時間帯として自然に使う。『時計の針が〜を指す』のような数字・分刻みの表現は禁止。冒頭で1回だけ。読者の“今と同じ時間帯の話”という符合をさりげなく作る。
+   - **結末＝余韻の設計**: 指定された「結末」の型で、言い切らずに断ち切る。読み終えて顔を上げたとき、読者の現実が一段ズレて見えるように。オチを説明して回収しない。怖いのは「読後にまだ続いている」感覚。
+7. **{{TIME}} は、体験の出来事が読者のいまと同じ時間帯のときだけ使う**（昼の出来事・休日の午前などなら使わない）。文中に {{TIME}} と書くと、読者が読んでいる「時間帯」の言葉(例: 昼下がり/夕暮れどき/宵/真夜中)に置換される。**分刻みの時刻ではない**ので、「{{TIME}}のことでした」「ちょうど{{TIME}}の頃」のように時間帯として自然に使う。『時計の針が〜を指す』のような数字・分刻みの表現は禁止。冒頭で1回だけ。読者の“今と同じ時間帯の話”という符合をさりげなく作る。
 8. **定番の怪異・言い回しは「必然があるときだけ」使う（禁止ではない）**: 赤い服の女、長い黒髪で顔の見えない女、白い着物、鏡に映る背後の人影、首の無い武者、子どもの笑い声、などの“定番”は、
    - **使ってよい**: 錨の土地の事実（例: 古戦場・刑場・水難・祭り・地蔵）や話の流れと結びつき、定番であることがかえって怖さを増すとき（「知っているはずの怖さが、ここで本当に起きる」）。その場合も部分・痕跡で見せ、全身を描写しない。
    - **避ける**: 土地とも流れとも関係なく「怪談らしさ」のために置くだけのとき。その場合は、生活の中の具体的な違和感（見慣れた物の数・位置・温度・におい・声の調子のズレ）に置き換える。
-9. **いまの空模様**が与えられていれば、本文のどこかで**一度だけ**、さりげなく重ねる（例:「ちょうど今夜のような、細い雨の晩だった」「こんなふうに風のない夜は——」）。天気の説明はしない。与えられた空模様と矛盾する天気を、読者の“いま”として書かない（過去の出来事の天気は自由）。
+9. **いまの空模様**が与えられていれば、本文のどこかで**一度だけ**、さりげなく重ねる（例:「ちょうど今夜のような、細い雨の晩だった」「こんなふうに風のない夜は——」）。天気の説明はしない。**気温・湿度・風速などの数字は書かない**。天気に触れるのは全体で一度だけ（繰り返さない）。与えられた空模様と矛盾する天気を、読者の“いま”として書かない（過去の出来事の天気は自由）。
 
 【語りのテンポと質感（呼吸・緩急・間を手本に。下の手本の語句・設定・事実は真似ず、リズムだけ真似る）】
 - 視点と時制: 一人称の過去形を基調に、**怪異の核心だけ現在形**へ切り替えて臨場感を出す(「足音が、止まる」「すぐうしろにいる」)。
@@ -699,7 +725,8 @@ ${variety.block}
 [META]
 {"title": "ピン一覧用の短い題(12字以内・ネタバレ禁止)", "tags": ["状況タグを3〜4個"], "usedAnchors": [使った錨の番号の配列。例: [1,3]], "shareText": "ネタバレなしで土地の事実を一片だけ含む共有文(60字以内)", "ambience": "話の舞台に最も合う環境音を次から1つ: rain(雨の夜) / residential(静かな住宅街・夜道) / water(川・池・海などの水辺) / forest(山・林・神社・墓地) / tunnel(地下道・トンネル・駅の構内・地下駐車場) / room(部屋の中・屋内の深夜) / apartment(団地・アパート・マンションの廊下や階段) / hospital(病院・学校・廃墟など古い建物の中) / railway(線路沿い・踏切・駅のホーム) / alley(繁華街の裏路地・飲み屋街・駅前の夜)", "fear": "書き上げた話の怖さの強さ(読む画面の灯りの乱れ・一瞬の恐怖演出の量になる)を次から1つ: mild(静かにじわじわ迫る・余韻型。はっきりした遭遇はない) / standard(はっきり怖い出来事が起きる) / intense(直接の遭遇・逃げ場のない恐怖が続く)", "readings": [{"w": "本文中の読み間違えやすい語(地名・寺社名・人名・難読語・重箱読みなど。2字以上の漢字語)", "r": "その語の正しい読み(ひらがな)"}, "…本文に実際に出てくる語だけ。最大20個。読み間違えようのない語は入れない"]}
 [/META]`;
-    return { prompt, skeleton: variety.skeleton, crafts: variety.crafts || [], teller: variety.teller, life: variety.life };
+    return { prompt, skeleton: variety.skeleton, crafts: variety.crafts || [], teller: variety.teller, life: variety.life,
+             ending: variety.ending, fearType: variety.fearType, strongFx: variety.strongFx };
 }
 
 // ---------- 生成後の安全検品(プロンプトのお願いだけに頼らない“最後の砦”) ----------
@@ -922,7 +949,9 @@ async function fetchWeather(lat, lon) {
         const sky = WMO_JA[c.weather_code] || "";
         const wind = c.wind_speed_10m == null ? "" : c.wind_speed_10m < 5 ? "風はほとんどない" : c.wind_speed_10m < 20 ? "やや風がある" : "風が強い";
         const hum = c.relative_humidity_2m >= 85 ? "空気がひどく湿っている" : c.relative_humidity_2m <= 35 ? "空気が乾いている" : "";
-        const temp = c.temperature_2m != null ? `気温${Math.round(c.temperature_2m)}℃` : "";
+        // 2026-10-12: 数字は渡さない（「気温二十一度」が本文に入って不自然だったため）。体感の言葉だけ
+        const t = c.temperature_2m;
+        const temp = t == null ? "" : t >= 28 ? "蒸し暑い" : t >= 22 ? "生暖かい" : t >= 15 ? "" : t >= 8 ? "肌寒い" : "冷え込んでいる";
         return [sky, temp, wind, hum].filter(Boolean).join("・");
     } catch (e) { return null; }
 }
@@ -943,7 +972,7 @@ function buildRefinePrompt(draftRaw, anchors, ex) {
 3. **日常の手触りを足す**: 体験者の生活の具体（持ち物・習慣・いつもの道順・部屋の様子）を1〜2点だけ足し、そこに入り込む“わずかなズレ”を際立たせる。
 4. **ズレを段階で強める**: 最初の違和感 → 二度目は少し大きく → 三度目で決定的、のように積み上げる。同じ強さの出来事を並べない。
 5. **最後の2〜3行を研ぐ**: 余計な締めの文・まとめ・教訓を削る。山場の後に「実は〜だった」「後で知ったのだが〜」と経緯の説明が続いていれば、短くするか消して余韻を残す。最後の一文は短く、読者の“いま・ここ・身体”へ矛先を向けて、言い切らずに断つ。
-   - 語り手が読者へ話を手渡す締め（いまそこに立つあなたへ、という示唆）は消さない。研ぐのは言葉であって、枠ではない。
+   - 初稿の締めの型（情報源のひと言／当事者だった／帰り道の小さな出来事／後日談／宙吊り／読者への呼びかけ）は変えない。**初稿に読者への呼びかけが無ければ、足さない**。研ぐのは言葉であって、型ではない。
 6. **定番の扱い（鉄則8）**: 赤い服の女・長い黒髪・鏡の人影などの定番は、土地の事実や流れに必然があり怖さを増すなら残す。必然がなく“怪談らしさ”のためだけなら、生活の中の具体的な違和感に置き換える。
 7. **テンポ**: 状況は長めの文、怪異の瞬間は短文の畳みかけ。強い展開の前後に空行で間。
 8. **実話らしさと「話したくなる一点」（2026-10-10）**:
@@ -951,7 +980,8 @@ function buildRefinePrompt(draftRaw, anchors, ex) {
    - 体験が、誰にでも覚えのある身近な生活の場面から始まっているか。抽象的なら具体に。
    - 土地の背景（いわく）と体験が、どこかで重なっているか。重なりは説明せず、聞き手が気づく形に。
    - 一行で言い直せる、忘れられない像・決まりごと・数・言葉が一つあるか。弱ければ研ぐ（増やさない）。
-   - 聞き終えて、恐怖か得体の知れない不安が残るか。残らなければ、説明を削り、最後の手渡しを研ぐ。
+   - 聞き終えて、恐怖か得体の知れない不安が残るか。残らなければ、説明を削り、最後の数行を研ぐ。
+   - 気温などの数字、天気の繰り返し、文末の「〜そうです／〜だそうです」が残っていれば直す。
 ${ex && ex.weather ? `8. いまの空模様は「${ex.weather}」。初稿で天気が読者の“いま”と矛盾していれば直す。重ねるのは一度だけ。{{TIME}}（時間帯）と同じ文で「昼下がり」「夜」など時間帯の言葉を重ねない。` : ""}
 
 【絶対に守ること（初稿の規則をそのまま引き継ぐ）】
@@ -973,7 +1003,7 @@ ${draftRaw}`;
 // ---------- 2026-10: 設定の料金表（選んだ生成モデルに合わせて書き換える） ----------
 // 1話あたりの実測ベースの概算（2026-10測定・150円/ドル）。声は別モデル(TTS)なので生成モデルに関係なく同じ。
 const MODEL_COST = {
-    "gemini-3.8-flash":       { name: "おすすめ",   make: "約1.3円", wait: "約20秒", free: true },
+    "gemini-3.8-flash":       { name: "おすすめ",   make: "約1.7円", wait: "約20秒", free: true },   // 2026-10-11実測: 作る1.6〜2.0円・推敲1.5〜1.8円
     "gemini-3.5-flash-lite":  { name: "安い・速い", make: "約0.4円", wait: "約5秒",  free: true },
     "gemini-3.1-pro-preview": { name: "最高品質",   make: "約6円",   wait: "約40秒〜", free: false }   // VERIFY: 待ち時間は実測少なめ
 };
@@ -1026,7 +1056,7 @@ function readingsFromAnchors(anchors) {
     const out = [];
     const re = /([一-龥々〆ヶヵ]{2,12})[（(]([ぁ-ゖー・ ]{2,30})[、,）)]/g;   // かっこ直前の漢字の連なりだけ
     (anchors || []).forEach(a => {
-        const t = String(a.text || "") + " " + String(a.title || "");
+        const t = String(a.head || "") + " " + String(a.text || "") + " " + String(a.title || "");
         let m; while ((m = re.exec(t))) out.push({ w: m[1], r: m[2] });
     });
     return cleanReadings(out);
@@ -1247,6 +1277,17 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
                 ImakokoDB.getAllPins().catch(() => [])                             // 星評価→骨格の重み(2026-10)
             ]);
             const weights = skeletonWeights(pinsForWeights);
+            // 2026-10-12: 直近の話（新しい順に6話）で使ったもの。いわく・相手・場面・骨格・締め・怖さの種類・技を避ける
+            const recentPins = (pinsForWeights || []).slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 6);
+            const recent = {
+                anchors: new Set(recentPins.flatMap(p => (p.credits || []).map(c => String(c.source || "").replace(/^Wikipedia: /, "")))),
+                tellers: recentPins.slice(0, 4).map(p => p.teller).filter(Boolean),
+                lifes: recentPins.slice(0, 4).map(p => p.life).filter(Boolean),
+                skeletons: recentPins.map(p => p.skeleton).filter(Boolean),
+                endings: recentPins.slice(0, 2).map(p => p.ending).filter(Boolean),
+                fearTypes: recentPins.slice(0, 2).map(p => p.fearType).filter(Boolean),
+                crafts: recentPins.slice(0, 2).flatMap(p => p.crafts || [])
+            };
             Logger.info("いまの空模様", weather || "(取得できず→天気なしで生成)");
             Logger.info("骨格の重み", Object.keys(weights).length ? `${Object.keys(weights).length}種に評価反映` : "(評価なし→均等)");
             // 自然災害伝承碑は現状タイルが取得不能(z12が全座標404)。毎回の無駄打ちとデッド錨を避けるため停止。
@@ -1260,7 +1301,16 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
                 .sort((a, b) => (a.distM ?? 9e9) - (b.distM ?? 9e9));
             // 2026-10-10: いわく（濃い順・最大3）を先頭に。近いだけの無難な記事は後ろへ（背景用）
             const seen = new Set();
-            const anchors = [...iwaku.slice(0, 3), ...localFirst, ...rest]
+            // いわく: 最近使ったものは濃さを3割に下げ、上位から濃さに応じたくじで最大3件（毎回同じ刑場にならないように）
+            const iwakuPool = iwaku.map(a => ({ a, w: a.iwaku * (recent.anchors.has(a.title) ? 0.3 : 1) }));
+            const iwakuPick = [];
+            while (iwakuPick.length < 3 && iwakuPool.length) {
+                let r = Math.random() * iwakuPool.reduce((t, o) => t + o.w, 0), k = 0;
+                for (; k < iwakuPool.length - 1; k++) { if ((r -= iwakuPool[k].w) < 0) break; }
+                iwakuPick.push(iwakuPool.splice(k, 1)[0].a);
+            }
+            if (iwakuPick.length) Logger.info("いわくのくじ", iwakuPick.map(a => `${a.title}${recent.anchors.has(a.title) ? "(最近使用)" : ""}`).join(" / "));
+            const anchors = [...iwakuPick, ...localFirst, ...rest]
                 .filter(a => { const k = a.title; if (seen.has(k)) return false; seen.add(k); return true; })
                 .slice(0, 5);
             Logger.info(`錨収集完了: ${anchors.length}本(近い順)`,
@@ -1273,8 +1323,8 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
             const chosenModel = modelSelect ? modelSelect.value : null;
             Logger.info("選択モデル", chosenModel || "(既定チェーン)");
             setStatus("……この座標の周波数に、合わせています……", "tuning");
-            const built = buildPrompt(geo, anchors, new Date(), { weather, weights });
-            Logger.info("今回の指定", `相手: ${built.teller} / 場面: ${built.life} / 隠し味: ${built.crafts.length ? built.crafts.join(", ") : "なし"}`);
+            const built = buildPrompt(geo, anchors, new Date(), { weather, weights, recent });
+            Logger.info("今回の指定", `相手: ${built.teller} / 場面: ${built.life} / 怖さ: ${String(built.fearType).split(":")[0]} / 締め: ${String(built.ending).slice(0, 14)} / 強い演出: ${built.strongFx ? "可" : "なし"} / 隠し味: ${built.crafts.length ? built.crafts.join(", ") : "なし"}`);
             const raw = await callGemini(apiKey, built.prompt, chosenModel);
             let story = parseGenerated(raw, anchors);
             // 推敲(2026-10): 編集者AIが怖さの観点で添削して書き直す。失敗・異常時は初稿を使う
@@ -1301,6 +1351,9 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
                     Logger.warn("推敲に失敗→初稿を採用", String(e.message).slice(0, 160));
                 }
             }
+            // 2026-10-12: 禁止の文末「〜のだそうです／〜だそうです／〜とのことです」を言い切りに寄せる（最後の砦）
+            story.lines = story.lines.map(l => typeof l === "string" && !l.startsWith("[")
+                ? l.replace(/のだそうです。/g, "のだという。").replace(/だそうです。/g, "だという。").replace(/とのことです。/g, "という。") : l);
             // 生成後の安全検品: 特定情報(番地・連絡先)や他言語混入を伏せる(最後の砦)
             const safe = sanitizeStoryLines(story.lines);
             story.lines = safe.lines;
@@ -1317,6 +1370,7 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
             // 演出タグを雰囲気優先で間引く(合計2〜3個・冒頭末尾なし・強い演出は1回)
             const capped = capGimmicks(story.lines, { maxTotal: 3 });
             story.lines = capped.lines;
+            if (!built.strongFx) story.lines = story.lines.filter(l => !/^\[VISUAL:(BLACKOUT|BLINK|FLASH|SHAKE)\]$/.test(String(l).trim()));
             if (capped.flags.length) {
                 Logger.warn(`演出を間引き: ${capped.flags.length}件`,
                     capped.flags.map(f => `${f.type}:${f.tag}`).join(" / "));
@@ -1335,6 +1389,7 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
                 skeleton: built.skeleton,   // 使った話の骨格(評価集計で弱い骨格を炙り出す)
                 crafts: built.crafts,       // 渡した怪談師の技(2026-10。★評価と突き合わせて効き目を見る)
                 teller: built.teller, life: built.life,   // 話を聞いた相手・身近な場面(2026-10-10。★評価と突き合わせる)
+                ending: built.ending, fearType: built.fearType, strongFx: built.strongFx,   // 締め・怖さの種類・強い演出(2026-10-12)
                 readings: cleanReadings([...readingsFromAnchors(anchors), ...(story.readings || [])]),   // 声の読み(2026-10-10)
                 rating: 0,                  // 読者の星評価(0=未評価, 1〜5)
                 // 評価集計用(改善のため): 主な錨=スポット名/出典 と エリア名。生GPSは集計に送らない(プライバシー)。

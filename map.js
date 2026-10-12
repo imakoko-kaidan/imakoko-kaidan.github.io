@@ -107,14 +107,18 @@ document.addEventListener("DOMContentLoaded", async () => {
                 h.textContent = lastPref;
                 itemsEl.appendChild(h);
             }
-            const item = document.createElement("button");
+            // 2026-10-12: 一覧から直接「読み返す」（ボタンの中にリンクは置けないので、項目は div にする）
+            const item = document.createElement("div");
             item.className = "pin-item" + (pin.id === selectedId ? " selected" : "");
-            item.type = "button";
+            item.setAttribute("role", "button");
+            item.tabIndex = 0;
             item.innerHTML =
                 `<p class="pi-title">📍 ${escapeHtml(pin.title || "無題")} <span class="pi-stars">${stars(pin.rating || 0)}</span></p>` +
                 `<p class="pi-meta">${escapeHtml(pin.prefecture ? pin.prefecture + " " : "")}${escapeHtml(pin.placeName || "")} / ${formatDate(pin.createdAt)} ` +
-                `<span class="pi-tags">${(pin.tags || []).map(t => "#" + escapeHtml(t)).join(" ")}</span></p>`;
-            item.addEventListener("click", () => selectPin(pin.id, { scrollIntoView: false }));
+                `<span class="pi-tags">${(pin.tags || []).map(t => "#" + escapeHtml(t)).join(" ")}</span></p>` +
+                `<a class="pi-read" href="./viewer.html?pin=${encodeURIComponent(pin.id)}">読み返す</a>`;
+            item.addEventListener("click", (e) => { if (e.target.closest(".pi-read")) return; selectPin(pin.id, { scrollIntoView: false }); });
+            item.addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === item) { e.preventDefault(); selectPin(pin.id, { scrollIntoView: false }); } });
             itemsEl.appendChild(item);
             listItems[pin.id] = item;
         });
