@@ -7,7 +7,7 @@
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
-    <script src="./app-version.js?v=0.177"></script>
+    <script src="./app-version.js?v=0.179"></script>
     <title>イマココ怪談</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg">
     <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png">
@@ -29,7 +29,7 @@
     <meta property="og:image:height" content="630">
     <meta name="twitter:card" content="summary_large_image">
     <link href="https://fonts.googleapis.com/css2?family=Shippori+Mincho&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="./home.css?v=0.177">
+    <link rel="stylesheet" href="./home.css?v=0.179">
 </head>
 <body>
     <!-- トップページの背景画像（最背面・CSSグリッチ） -->
@@ -140,7 +140,7 @@
             <label class="toggle-row">
                 <input type="checkbox" id="refine-enabled">
                 <span class="toggle-text"><b>推敲（すいこう）する</b>
-                    <small>オン：書き上がった話を、AIの編集者がもう一度読み直し、より怖く・具体的に書き直してから届けます。待ち時間がのびます。<br>オフ：最初に書けた話をそのまま届けます（早い）。</small></span>
+                    <small>オン：書き上がった話を自動で点検し、直すところが見つかったときだけ、AIの編集者が書き直してから届けます（そのときは待ち時間がのびます）。<br>オフ：最初に書けた話をそのまま届けます。</small></span>
             </label>
             <label class="toggle-row">
                 <input type="checkbox" id="voice-enabled">
@@ -151,7 +151,7 @@
             <p class="note">※ 無料枠は1日に使える回数に上限があります。声は1話で約30回使うので、早めに上限に届きます。<br>
             ・「無料枠のキー」＝ Google AI Studio で支払い方法を登録していないキー。無料枠では、送った文章がGoogleのサービス改善に使われることがあります。<br>
             ・声は一度聞いた話なら端末に保存され、2回目からは0円。初期はOFFです。</p>
-            <p class="note">※ 選んだモデルで生成します。失敗時は他の有効なモデルへ自動フォールバックします。コストは1話あたりの実測ベースの概算（2026-10測定・為替150円/ドル。3.8 Flashは2027年1月から約2倍）。<br>※ PCなど位置情報が取れない端末では座標を直接入力してください。空欄なら自動で現在地を測位します。位置情報は怪談の生成のみに使い端末の外に保存しません。検証用ビルドです。<br>※ 詳しくは <a href="./terms.html">利用規約</a> ・ <a href="./privacy.html">プライバシーポリシー</a> をご覧ください。</p>
+            <p class="note">※ 選んだモデルで作ります。混んでいるときや、無料枠の1日の回数に届いたときは、自動で別のモデルに切り替わります。無料枠は、モデルごとに1日の回数の上限があります。料金は1話あたりの概算です（2026年10月の実測、150円/ドル）。<br>※ PCなど位置情報が取れない端末では座標を直接入力してください。空欄なら自動で現在地を測位します。位置情報は怪談の生成のみに使い端末の外に保存しません。検証用ビルドです。<br>※ 詳しくは <a href="./terms.html">利用規約</a> ・ <a href="./privacy.html">プライバシーポリシー</a> をご覧ください。</p>
         </details>
 
         <details id="log-panel" class="settings log-panel">
@@ -166,19 +166,20 @@
         <footer>
             <p>※ 音が出ます。1人の時は周りにお気をつけください…</p>
             <p class="legal-links"><a href="./terms.html">利用規約</a> ・ <a href="./privacy.html">プライバシーポリシー</a></p>
+            <p class="copyright">© 2026 <a href="https://x.com/EDGES_APPS" target="_blank" rel="noopener">ムゥさん</a>. All Rights Reserved.</p>
             <p class="app-ver" data-app-version>v—</p>
         </footer>
     </main>
 
-    <script src="./settings.js?v=0.177"></script>
-    <script src="./prefs.js?v=0.177"></script>
-    <script src="./db.js?v=0.177"></script>
-    <script src="./home-fx.js?v=0.177"></script>
-    <script src="./story_skeletons.js?v=0.177"></script>
-    <script src="./sound_cues.js?v=0.177"></script>
-    <script src="./trivia.js?v=0.177"></script>
-    <script src="./wait_feed.js?v=0.177"></script>
-    <script src="./generate.js?v=0.177"></script>
-    <script src="./app_share.js?v=0.177"></script>
+    <script src="./settings.js?v=0.179"></script>
+    <script src="./prefs.js?v=0.179"></script>
+    <script src="./db.js?v=0.179"></script>
+    <script src="./home-fx.js?v=0.179"></script>
+    <script src="./story_skeletons.js?v=0.179"></script>
+    <script src="./sound_cues.js?v=0.179"></script>
+    <script src="./trivia.js?v=0.179"></script>
+    <script src="./wait_feed.js?v=0.179"></script>
+    <script src="./generate.js?v=0.179"></script>
+    <script src="./app_share.js?v=0.179"></script>
 </body>
 </html>

@@ -34,7 +34,7 @@ window.ImakokoSettings = (() => {
         return score <= 3 ? "mild" : score <= 8 ? "standard" : "intense";
     }
     const SCARE_LABEL = { mild: "静か", standard: "標準", intense: "強め" };
-    // 推敲(2026-10): 初稿を編集者AIが怖さの観点で書き直す。初期値 ON（+約1.3円・+約20秒）
+    // 推敲(2026-10): 初稿を点検し、問題があるときだけ編集者AIが書き直す（2026-12-25〜）。初期値 ON
     const REFINE_KEY = "imakoko_refine";
     function refineEnabled() {
         try { return localStorage.getItem(REFINE_KEY) !== "0"; } catch (e) { return true; }

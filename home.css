@@ -759,3 +759,7 @@ footer .legal-links { font-size: .7rem; letter-spacing: .1em; }
     min-height: 40px; padding: 0 .9em; border-radius: 999px; border: 1px solid rgba(170, 190, 230, .35); color: #cfd6ea;
     font-size: .78rem; letter-spacing: .08em; text-decoration: none; background: rgba(28, 34, 51, .7); white-space: nowrap; }
 .pin-item .pi-read:active { background: rgba(60, 72, 104, .9); }
+
+/* 著作権表示（2026-10-18） */
+footer p.copyright { font-size: .64rem; letter-spacing: .1em; color: #6a707c; margin-top: .5rem; }
+footer p.copyright a { color: #8a93ad; text-decoration: none; border-bottom: 1px dotted #3a445c; }

@@ -45,69 +45,129 @@ const Logger = (() => {
 // ※ 2.5系は2026-09-18から「過去に使ったユーザーのみ」に制限 → 新規ユーザーのキーでは使えないため除外
 // ※ モデルは更新が速い。BUGLOG #9/#17 のとおり半年ごとに公式ドキュメントで要再確認
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
-const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-flash-latest"];
+// 2026-12-25: 公式の料金表で「無料枠あり」を確認したものだけを、質の高い順に並べる。混雑・上限のときは次へ切り替える
+const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-4-hydrogen"];
+// flash-lite は自動の切り替え先に入れない（2026-12-25の試作で、話が崩れカードも生かせなかった）。設定で選んだときだけ使う
 
-// 実費の目安表示用(USD / 100万トークン。公式Pricing 2026-10-07時点。3.6/3.8は2026年末までの導入価格)
+// 実費の目安表示用(USD / 100万トークン。公式Pricing 2026-12-25確認。3.6/3.8は2027-01-01から2倍)
+const PRICE_UP = Date.now() >= Date.UTC(2027, 0, 1, 8);   // 太平洋時間の2027年1月1日0時
 const GEMINI_PRICES = {
-    "gemini-3.8-flash":       { in: 0.75, out: 3.75 },
-    "gemini-3.6-flash":       { in: 0.75, out: 3.75 },
+    "gemini-3.8-flash":       PRICE_UP ? { in: 1.50, out: 7.50 } : { in: 0.75, out: 3.75 },
+    "gemini-3.6-flash":       PRICE_UP ? { in: 1.50, out: 7.50 } : { in: 0.75, out: 3.75 },
+    "gemini-helium":          { in: 1.50, out: 7.50 },
+    "gemini-4-hydrogen":      { in: 1.50, out: 7.50 },
     "gemini-3.5-flash-lite":  { in: 0.30, out: 2.50 },
     "gemini-3.1-pro-preview": { in: 2.00, out: 12.00 }
 };
 const YEN_PER_USD = 150;
 
-async function callGemini(apiKey, prompt, preferredModel) {
-    // 選択モデルを先頭に、残りを重複排除でフォールボールとして続ける
-    const models = preferredModel
-        ? [preferredModel, ...GEMINI_MODELS.filter(m => m !== preferredModel)]
-        : GEMINI_MODELS;
-    let lastErr = null;
-    for (const model of models) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-                Logger.info(`Gemini呼び出し: ${model} (試行${attempt + 1})`);
-                const t0 = performance.now();
-                const res = await fetch(`${GEMINI_API_BASE}/models/${model}:generateContent?key=${apiKey}`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
-                });
-                if (!res.ok) {
-                    const body = await res.text();
-                    const err = new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
-                    err.status = res.status;
-                    throw err;
-                }
-                const data = await res.json();
-                const text = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-                Logger.info(`Gemini応答: ${model}, ${Math.round(performance.now() - t0)}ms, ${text.length}文字`);
-                // 実際のトークン数と実費の目安(思考トークンも出力側として課金される)
-                const u = data.usageMetadata || {};
-                const outTok = (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0);
-                const price = GEMINI_PRICES[model];
-                const yen = price
-                    ? (((u.promptTokenCount || 0) * price.in + outTok * price.out) / 1e6 * YEN_PER_USD).toFixed(2) + "円"
-                    : "(単価未登録)";
-                Logger.info("使用量", { in: u.promptTokenCount, out: u.candidatesTokenCount, thinking: u.thoughtsTokenCount, 目安: yen });
-                if (text.trim()) return text;
-                throw new Error("空の応答");
-            } catch (e) {
-                lastErr = e;
-                Logger.warn(`Gemini失敗: ${model}`, { status: e.status, message: String(e.message).slice(0, 200) });
-                if (e.status === 404) break; // モデルが無い → 次のモデルへ
-                if (e.status === 400 || e.status === 403) {
-                    // キーそのものが不正なら、どのモデルでも無理 → 即時中断
-                    if (/API_KEY_INVALID|API key not valid|API key expired/i.test(e.message)) {
-                        throw new Error("APIキーが無効です。設定欄のキーを確認してください。");
-                    }
-                    // それ以外(そのキーでは使えないモデル等)は次のモデルへ
-                    break;
-                }
-                await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+// 無料枠の「1日の上限」に届いたモデルは、その日（太平洋時間）のあいだ飛ばす
+const EXHAUST_KEY = "imakoko_quota_done";
+function quotaDay() {
+    try { return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Los_Angeles" }).format(new Date()); }
+    catch (e) { return new Date().toISOString().slice(0, 10); }
+}
+function quotaDone(keyTail) {
+    try {
+        const o = JSON.parse(localStorage.getItem(EXHAUST_KEY) || "{}");
+        return (o.day === quotaDay() && o.key === keyTail && Array.isArray(o.models)) ? o.models : [];
+    } catch (e) { return []; }
+}
+function markQuotaDone(keyTail, model) {
+    try {
+        const models = [...new Set([...quotaDone(keyTail), model])];
+        localStorage.setItem(EXHAUST_KEY, JSON.stringify({ day: quotaDay(), key: keyTail, models }));
+    } catch (e) { /* 覚えられなくても動作に影響なし */ }
+}
+
+/**
+ * 話を書かせる（2026-12-25）。
+ *  - 失敗（混雑503・上限429など）したら、待たずに次のモデルへ
+ *  - 35秒たっても返事が無ければ、待ちながら次のモデルにも頼み、先に書けたほうを使う（残りは取り消す）
+ *  - 一巡して全部だめなら、少し待ってもう一巡。全体で約3分で諦める
+ * opts.onSwitch(次のモデル名): 切り替えの瞬間に呼ぶ。使ったモデルは callGemini.lastModel に残る。
+ */
+async function callGemini(apiKey, prompt, preferredModel, opts) {
+    const o = Object.assign({ hedgeMs: 35000, timeoutMs: 100000, totalMs: 180000, restMs: 6000 }, opts || {});
+    const keyTail = String(apiKey).slice(-4);
+    const all = preferredModel ? [preferredModel, ...GEMINI_MODELS.filter(m => m !== preferredModel)] : GEMINI_MODELS;
+    const dead = new Set(quotaDone(keyTail));       // 今日の上限に届いたもの・このキーで使えないもの
+    const startedAt = Date.now(), flying = new Map();   // 返事待ち: モデル名 → { ctrl, p }
+    let lastErr = null, tried = 0;
+
+    const ask = async (model, ctrl) => {
+        const timer = setTimeout(() => ctrl.abort(), o.timeoutMs);
+        try {
+            Logger.info(`Gemini呼び出し: ${model} (${tried}回目)`);
+            const t0 = performance.now();
+            const res = await fetch(`${GEMINI_API_BASE}/models/${model}:generateContent`, {
+                method: "POST",
+                signal: ctrl.signal,
+                headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+                body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+            });
+            const body = await res.text();
+            if (!res.ok) {
+                const err = new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
+                err.status = res.status; err.body = body;
+                throw err;
             }
+            const data = JSON.parse(body);
+            const text = (data.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join("");
+            Logger.info(`Gemini応答: ${model}, ${Math.round(performance.now() - t0)}ms, ${text.length}文字`);
+            // 実際のトークン数と実費の目安(思考トークンも出力側として課金される。無料枠のキーなら0円)
+            const u = data.usageMetadata || {}, price = GEMINI_PRICES[model];
+            const outTok = (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0);
+            const yen = price
+                ? (((u.promptTokenCount || 0) * price.in + outTok * price.out) / 1e6 * YEN_PER_USD).toFixed(2) + "円"
+                : "(単価未登録)";
+            Logger.info("使用量", { in: u.promptTokenCount, out: u.candidatesTokenCount, thinking: u.thoughtsTokenCount, 目安: yen });
+            if (!text.trim()) throw new Error("空の応答");
+            return { model, text };
+        } catch (e) {
+            return { model, err: e.name === "AbortError" ? Object.assign(new Error("混雑のため時間切れ"), { timeout: true }) : e };
+        } finally { clearTimeout(timer); }
+    };
+
+    try {
+        for (let round = 0; round < 2; round++) {
+            if (round) await new Promise(r => setTimeout(r, o.restMs));
+            const queue = all.filter(m => !dead.has(m));
+            if (!queue.length) break;
+            while (queue.length || flying.size) {
+                const left = o.totalMs - (Date.now() - startedAt);
+                if (left <= 0) break;
+                if (queue.length && (!flying.size || flying.hedge)) {
+                    const model = queue.shift();
+                    if (tried && o.onSwitch) o.onSwitch(model);
+                    tried++;
+                    const ctrl = new AbortController();
+                    flying.set(model, { ctrl, p: ask(model, ctrl) });
+                    flying.hedge = false;
+                }
+                let wake; const pause = new Promise(r => { wake = setTimeout(() => r(null), Math.min(left, queue.length ? o.hedgeMs : left)); });
+                const got = await Promise.race([pause, ...[...flying.values()].map(f => f.p)]);
+                clearTimeout(wake);
+                if (!got) { flying.hedge = true; continue; }        // 返事が遅い → 次のモデルにも頼む
+                flying.delete(got.model);
+                if (got.text) { callGemini.lastModel = got.model; return got.text; }
+                const e = got.err; lastErr = e;
+                Logger.warn(`Gemini失敗: ${got.model}`, { status: e.status, message: String(e.message).slice(0, 200) });
+                if (/API_KEY_INVALID|API key not valid|API key expired/i.test(String(e.body || e.message))) {
+                    throw new Error("APIキーが無効です。設定欄のキーを確認してください。");
+                }
+                if (e.status === 429 && /PerDay/i.test(e.body || "")) { dead.add(got.model); markQuotaDone(keyTail, got.model); }
+                else if (e.status === 404 || e.status === 400 || e.status === 403) dead.add(got.model);   // このキーでは使えないモデル
+                flying.hedge = true;                                // 失敗 → すぐ次へ
+            }
+            if (Date.now() - startedAt >= o.totalMs) break;
         }
+    } finally { for (const f of flying.values()) f.ctrl.abort(); }
+    if (all.every(m => dead.has(m)) && quotaDone(keyTail).length) {
+        throw new Error("無料枠の、今日の回数を使い切りました。日本時間の夕方（16〜17時ごろ）に戻ります。");
     }
-    throw new Error("全モデルで生成に失敗: " + (lastErr ? lastErr.message : "不明なエラー"));
+    if (lastErr && /Failed to fetch|NetworkError|Load failed/i.test(String(lastErr.message))) throw lastErr;
+    throw new Error("いまAIが混み合っていて、話を作れませんでした。少し時間をおいて、もう一度お試しください。");
 }
 
 // ---------- 錨収集(すべて失敗しても②フォールバックで生成は成立する) ----------
@@ -230,6 +290,50 @@ async function fetchIwakuAnchors(lat, lon) {
     }
     return anchors;
 }
+
+// ---------- 2026-12-25: いわくカード（spot_db/iwaku で点検済みの、その土地だけの具体的な事実） ----------
+/** 近くのカードから1枚選ぶ。最近使ったカードは選ばない。無ければ null（＝従来のいわく検索で作る） */
+async function pickIwakuCard(lat, lon, usedIds) {
+    try {
+        const d = await fetchJson("./iwaku_cards.json?v=" + (window.APP_VERSION || ""), 5000);
+        const used = new Set(usedIds || []);
+        const near = (d.cards || []).map(c => ({ c, d: haversine(lat, lon, c.lat, c.lon) })).filter(o => o.d <= (o.c.radius_m || 1500));
+        const pool = near.filter(o => !used.has(o.c.id));
+        Logger.info(`いわくカード: 圏内${near.length}枚・未使用${pool.length}枚`, near.map(o => `${o.c.title}(${Math.round(o.d)}m)`).join(" / ") || "(なし)");
+        if (!pool.length) return null;
+        const w = pool.map(o => 1 / (1 + o.d / 600));      // 近いほど選ばれやすい
+        let r = Math.random() * w.reduce((a, b) => a + b, 0), i = 0;
+        for (; i < pool.length - 1; i++) if ((r -= w[i]) < 0) break;
+        return cardToAnchor(pool[i].c, Math.round(pool[i].d));
+    } catch (e) { Logger.warn("いわくカードを読めず(従来の作り方で続行)", String(e.message || e.name)); return null; }
+}
+function cardToAnchor(c, distM) {
+    const pos = distM < 350 ? "いまの場所のすぐ近く"
+        : distM < 900 ? "いまの場所から少し先。「ここ」「この坂」とは言わず、「少し先の〇〇」「あの辺り」と言う"
+        : "いまの場所からは離れた土地。「ここ」「この坂」とは絶対に言わず、「少し離れた〇〇のほう」と言う";
+    const facts = [`何があったか: ${c.what}（${c.era}）`, c.who && `誰が: ${c.who}`, `状態の細部: ${c.detail.join(" ／ ")}`,
+        `どこ: ${c.where}`, c.now && `いまの姿: ${c.now}`, c.mourning && `弔い: ${c.mourning}`, c.rule && `言い伝え: ${c.rule}`,
+        c.rumor && `すでにある噂: ${c.rumor}`, c.name && `呼び名: ${c.name}`].filter(Boolean).join("\n");
+    return {
+        kind: "card", cardId: c.id, level: c.level, title: c.title, distM, kata: "いわくカード", priority: -2,
+        text: `■事実（この話で事実として言ってよいのは、ここに書かれたことだけ）\n${facts}\n位置: ${pos}\n■像のヒント（事実ではない。怪異の見た目・音・感触を考える手がかり）\n${c.motifs.join("／")}`,
+        credit: `${c.what}（${c.era}）`,          // 出典・待ち時間に出す文（種明かしになる細部は出さない）
+        facts, motifs: c.motifs || [],            // 点検用（像のヒントが史実として書かれていないか）
+        source: c.source, url: c.url
+    };
+}
+const CARD_RULE = (level) => `【いわくカードの使い方（今回の最重要。鉄則と食い違うときはこちらを優先）】
+- 錨1は「いわくカード」。話の芯は必ずこれにする。他の錨は、町の風景として軽く触れるだけ。
+- 「状態の細部」か「像のヒント」から**怪異の像を一つだけ**選び、体験の中に**理由を言わずに**置く。体験者も語り手も、その場では意味が分からない。像がはっきり現れるのは**2回まで**。
+- 選んだ像と土地の事実は、**終盤に一点だけ**重ねる。情報源の短い一言か、後から知った事実の一、二行で足りる。解説しない。使わなかった細部を並べない。
+- **「像のヒント」は史実ではない**。土地の過去を語る文（出土した・記録にある・昔ここで…）には、「事実」に書かれた言葉だけをそのまま使う（例: 事実が「下駄」なら、「片方だけの下駄が出た」と書かない）。
+- 同じものを**別の人も見聞きしていた**という一行を、どこかに一つ入れる。
+- 怪異は小さく、説明がつかないまま、いまも続いている形にする。派手に襲わせない。逃げて終わりにしない。
+- 体験者には、年代・仕事・その日そこにいた用事を具体的に与える。
+- **カードの「事実」に無い史実を足さない**（人数・年代・場所のその後・碑文・由来など）。書き終えたら、土地の過去について書いた文を見直し、カードに無いものは消す。${level === "C" ? `
+- **このカードは、関係者が存命の出来事**。背景として一言触れるだけにする。犠牲者を怪異の正体にしない。人数・逃げる様子・死の様子は書かない。` : ""}
+
+`;
 
 async function fetchWikipediaAnchors(lat, lon) {
     const anchors = [];
@@ -592,6 +696,7 @@ function buildPrompt(geo, anchors, now, extra) {
             const where = a.kind === "local_spot"
                 ? (a.areaLabel || "この一帯")
                 : `${distanceLabel(a.distM)}${a.distM != null ? `／約${a.distM}m` : ""}`;
+            if (a.kind === "card") return `【錨${i + 1}｜いわくカード】${a.title}\n${a.text}\n(出典: ${a.source})`;
             const kataTag = a.kind === "iwaku" ? `いわく(${a.iwaku >= 10 ? "濃" : "中"})｜`
                 : (a.kata ? `${a.kata}｜` : "");   // 型→語りの出どころ選択の手がかり
             const hint = a.hint ? `\n(語りの方向: ${a.hint})` : "";
@@ -708,7 +813,7 @@ Nさんは坂を駆け上がり、それきり、夜にあの道を使うのを�
 
 ${variety.block}
 
-【出力フォーマット(厳守)】
+${anchors[0] && anchors[0].kind === "card" ? CARD_RULE(anchors[0].level) : ""}【出力フォーマット(厳守)】
 [STORY]
 **1つの文(句点「。」まで)を必ず1行にする。** 句点の途中で改行してはいけない。一文が長くてもそのまま1行で書く。短い体言止めや「……」だけの行は許容。全体で35〜50行程度（薄い場合は細部と「その後」を足して厚くする。水増しの繰り返しは不可）。
 強い展開の前後には空白行を1つ入れて「間」を作る。
@@ -959,21 +1064,75 @@ async function fetchWeather(lat, lon) {
 }
 
 // ---------- 2026-10: 推敲（編集者AIが怖さの観点で添削して書き直す） ----------
+/** 漢数字を算用数字に（「二万」→20000）。史実の数字の照合用 */
+function kanToNum(t) {
+    return String(t).replace(/[０-９]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/,/g, "")
+        .replace(/[〇一二三四五六七八九十百千万0-9]+/g, m => {
+            if (/^[0-9]+$/.test(m)) return m;
+            const D = "〇一二三四五六七八九", U = { 十: 10, 百: 100, 千: 1000 };
+            if (/^[〇一二三四五六七八九]{2,}$/.test(m)) return [...m].map(c => D.indexOf(c)).join("");
+            let tot = 0, sec = 0, n = "", has = false;
+            for (const c of m) {
+                if (/[0-9]/.test(c)) { n += c; has = true; }
+                else if (D.includes(c)) { n = String(D.indexOf(c)); has = true; }
+                else if (U[c]) { sec += (has ? +n : 1) * U[c]; n = ""; has = false; }
+                else { tot += (sec + (has ? +n : 0) || 1) * 10000; sec = 0; n = ""; has = false; }
+            }
+            return String(tot + sec + (has ? +n : 0));
+        });
+}
+/**
+ * 初稿の点検（2026-12-25）。問題が見つかったときだけ推敲に回し、無料枠の回数を節約する。
+ * 見つけられるのは形の問題と、数字のある史実の創作だけ（数字の無い創作は、書く側への指示で抑える）。
+ */
+function draftIssues(lines, anchors, built) {
+    const L = (lines || []).map(String).filter(l => l && !l.startsWith("["));
+    const t = L.join("\n"), out = [];
+    if (L.length < 28) out.push(`短すぎる（${L.length}行）。具体の細部と「その後」を足す`);
+    if (L.length > 62) out.push(`長すぎる（${L.length}行）。繰り返しと説明を削る`);
+    if (!/「[^」]{4,}」/.test(L.slice(0, 12).join(""))) out.push("冒頭に情報源の話し言葉が無い。短く引用する");
+    const soudesu = (t.match(/そうです[。」]?|とのことです/g) || []).length;
+    if (soudesu >= 3) out.push(`「〜そうです」が${soudesu}回ある。言い切りに直す`);
+    if (/気温|[0-9０-９一二三四五六七八九十]+(度の|℃)/.test(t)) out.push("気温などの数字が入っている。体感の言葉に直す");
+    if (!/矛先/.test((built && built.ending) || "") && /あなた/.test(L.slice(-5).join(""))) out.push("指定に無い読者への呼びかけ（あなた）で終わっている。指定の締めの型に戻す");
+    if ((t.match(/(怖い|恐ろし|不気味|ゾッと|恐怖)/g) || []).length >= 3) out.push("感情語が多い。五感の具体に置き換える");
+    // 史実の数字の創作: 年号・3桁以上の人数などが、渡した事実のどこにも無い
+    const src = kanToNum((anchors || []).map(a => a.text).join("\n"));
+    const nums = new Set();
+    kanToNum(t).replace(/([0-9]{3,})\s*(年(?!前)|人|名|体|柱|点)/g, (m, n) => { if (!src.includes(n) && !(n.endsWith("0000") && src.includes(n.slice(0, -4) + "0000"))) nums.add(m); return m; });
+    // 像のヒントが、土地の史実として書かれている
+    const card = (anchors || []).find(a => a.kind === "card");
+    if (card) {
+        const past = /(かつて|昔|当時|江戸|明治|大正|昭和|戦後|震災|空襲|出土|掘り|調査|記録|見つかっ|出たんだ|出たそう|と一緒に出)/;
+        const leak = (card.motifs || []).filter(m => m.length >= 4 && !card.facts.includes(m) && L.some(l => l.includes(m) && past.test(l)));
+        if (leak.length) out.push(`「${leak.join("」「")}」は史実ではないのに、土地の過去として書かれている。錨1の「■事実」の言葉に直す`);
+    }
+    if (nums.size) out.push(`渡した事実に無い数字の史実がある（${[...nums].join("・")}）。消す`);
+    return out;
+}
+
 function buildRefinePrompt(draftRaw, anchors, ex) {
     const facts = anchors.length
-        ? anchors.map((a, i) => `【錨${i + 1}】${a.text.slice(0, 220)}`).join("\n")
+        ? anchors.map((a, i) => `【錨${i + 1}】${a.text.slice(0, a.kind === "card" ? 1500 : 220)}`).join("\n")
         : "(錨なし)";
     return `# あなたは実話怪談の名編集者
 新耳袋・平山夢明・川奈まり子の本を手がけてきた。目指すのは、聞き手に恐怖か得体の知れない不安を残し、誰かに話したくなる一話。下の【初稿】を、**同じ話のまま**「もっと怖く、もっと具体的に、もっと余韻が残る」ように書き直す。
 新しい話に作り替えない。登場人物・骨格・語り手の枠・使った土地の事実は保つ。
-
+${ex && ex.issues && ex.issues.length ? `
+【この初稿で見つかった問題（最優先で直す）】
+${ex.issues.map(x => "- " + x).join("\n")}
+` : ""}${anchors[0] && anchors[0].kind === "card" ? `
+【いわくカードの話の点検】
+- 土地の過去について書いた文を一つずつ、下の錨1の「■事実」と照らす。**書かれていない史実は消す**。「■像のヒント」は史実ではないので、過去の事実として書かれていたら、事実の言葉に直す。
+- 怪異の像がはっきり現れるのは2回まで。土地の事実と重ねるのは終盤の一点だけ。説明が続いていれば削る。
+` : ""}
 【書き直しの観点（上から順に効く）】
 1. **説明を削る**: 怪異の正体・理由・因果を説明している文、読者に感想を言わせる文、「〜のです」で回収する文を消す。わからないまま残すほうが怖い。
 2. **抽象を具体へ**: 「不気味な」「異様な」「何か」「気配」だけの文を、五感の具体（光の色・音の種類・におい・温度・手触り・数）に置き換える。感情語（怖い・ゾッとした等）は使わない。
    - ただし**ミリ・センチ・メートル等の測った数値は一話に一つまで**。数字で測るより、体の感覚（指一本ぶん・息がかかるほど）で書く。
 3. **日常の手触りを足す**: 体験者の生活の具体（持ち物・習慣・いつもの道順・部屋の様子）を1〜2点だけ足し、そこに入り込む“わずかなズレ”を際立たせる。
 4. **ズレを段階で強める**: 最初の違和感 → 二度目は少し大きく → 三度目で決定的、のように積み上げる。同じ強さの出来事を並べない。
-5. **最後の2〜3行を研ぐ**: 余計な締めの文・まとめ・教訓を削る。山場の後に「実は〜だった」「後で知ったのだが〜」と経緯の説明が続いていれば、短くするか消して余韻を残す。最後の一文は短く、読者の“いま・ここ・身体”へ矛先を向けて、言い切らずに断つ。
+5. **最後の2〜3行を研ぐ**: 余計な締めの文・まとめ・教訓を削る。山場の後に「実は〜だった」「後で知ったのだが〜」と経緯の説明が続いていれば、短くするか消して余韻を残す。最後の一文は短く、初稿の締めの型のまま、言い切らずに断つ。
    - 初稿の締めの型（情報源のひと言／当事者だった／帰り道の小さな出来事／後日談／宙吊り／読者への呼びかけ）は変えない。**初稿に読者への呼びかけが無ければ、足さない**。研ぐのは言葉であって、型ではない。
 6. **定番の扱い（鉄則8）**: 赤い服の女・長い黒髪・鏡の人影などの定番は、土地の事実や流れに必然があり怖さを増すなら残す。必然がなく“怪談らしさ”のためだけなら、生活の中の具体的な違和感に置き換える。
 7. **テンポ**: 状況は長めの文、怪異の瞬間は短文の畳みかけ。強い展開の前後に空行で間。
@@ -1005,7 +1164,7 @@ ${draftRaw}`;
 // ---------- 2026-10: 設定の料金表（選んだ生成モデルに合わせて書き換える） ----------
 // 1話あたりの実測ベースの概算（2026-10測定・150円/ドル）。声は別モデル(TTS)なので生成モデルに関係なく同じ。
 const MODEL_COST = {
-    "gemini-3.8-flash":       { name: "おすすめ",   make: "約1.7円", wait: "約20秒", free: true },   // 2026-10-11実測: 作る1.6〜2.0円・推敲1.5〜1.8円
+    "gemini-3.8-flash":       { name: "おすすめ",   make: PRICE_UP ? "約3.4円" : "約1.7円", wait: "約20秒", free: true },   // 2026-10-11実測。2027-01-01に2倍
     "gemini-3.5-flash-lite":  { name: "安い・速い", make: "約0.4円", wait: "約5秒",  free: true },
     "gemini-3.1-pro-preview": { name: "最高品質",   make: "約6円",   wait: "約40秒〜", free: false }   // VERIFY: 待ち時間は実測少なめ
 };
@@ -1021,8 +1180,8 @@ function renderCostTable() {
             <thead><tr><th></th><th>無料枠のキー</th><th>支払い登録したキー</th><th>待ち時間</th></tr></thead>
             <tbody>
                 <tr><th>怪談をつくる</th><td>${free("0円")}</td><td>${c.make}</td><td>${c.wait}</td></tr>
-                <tr><th>＋推敲</th><td>${free("0円")}</td><td>＋${c.make}</td><td>＋${c.wait}</td></tr>
-                <tr><th>＋語り手の声</th><td>0円<sup>※</sup></td><td>＋約7円</td><td>読みながら</td></tr>
+                <tr><th>＋推敲（必要なときだけ）</th><td>${free("0円")}</td><td>＋${c.make}</td><td>＋${c.wait}</td></tr>
+                <tr><th>＋語り手の声</th><td>0円<sup>※</sup></td><td>＋${PRICE_UP ? "約14円" : "約7円"}</td><td>読みながら</td></tr>
             </tbody>
         </table>
         ${c.free ? "" : '<p class="note">このモデルは支払い登録したキーでのみ使えます。無料枠のキーでは、自動で「おすすめ」のモデルに切り替えて作ります（0円）。</p>'}`;
@@ -1084,8 +1243,8 @@ function parseGenerated(text, anchors) {
     }
     const used = Array.isArray(meta.usedAnchors) ? meta.usedAnchors : anchors.map((_, i) => i + 1);
     const credits = anchors
-        .filter((_, i) => used.includes(i + 1))
-        .map(a => ({ fact: a.text.slice(0, 160), source: a.source, url: a.url, distM: a.distM ?? null }));
+        .filter((a, i) => a.kind === "card" || used.includes(i + 1))     // カードは話の芯なので必ず出典に載せる
+        .map(a => ({ fact: (a.credit || a.text).slice(0, 160), source: a.source, url: a.url, distM: a.distM ?? null }));
 
     return {
         title: typeof meta.title === "string" ? meta.title.slice(0, 20) : "",
@@ -1312,7 +1471,11 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
                 iwakuPick.push(iwakuPool.splice(k, 1)[0].a);
             }
             if (iwakuPick.length) Logger.info("いわくのくじ", iwakuPick.map(a => `${a.title}${recent.anchors.has(a.title) ? "(最近使用)" : ""}`).join(" / "));
-            const anchors = [...iwakuPick, ...localFirst, ...rest]
+            // 2026-12-25: いわくカードがあれば、それを芯にする（他は町の風景として2つまで）。最近10話で使ったカードは使わない
+            const usedCards = (pinsForWeights || []).slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).slice(0, 10).map(p => p.cardId).filter(Boolean);
+            const card = await pickIwakuCard(lat, lon, usedCards);
+            if (card) Logger.info("いわくカードを採用", `${card.title}(${card.distM}m・${card.level})`);
+            const anchors = card ? [card, ...[...localFirst, ...rest].slice(0, 2)] : [...iwakuPick, ...localFirst, ...rest]
                 .filter(a => { const k = a.title; if (seen.has(k)) return false; seen.add(k); return true; })
                 .slice(0, 5);
             Logger.info(`錨収集完了: ${anchors.length}本(近い順)`,
@@ -1327,15 +1490,19 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
             setStatus("……この座標の周波数に、合わせています……", "tuning");
             const built = buildPrompt(geo, anchors, new Date(), { weather, weights, recent });
             Logger.info("今回の指定", `相手: ${built.teller} / 場面: ${built.life} / 怖さ: ${String(built.fearType).split(":")[0]} / 締め: ${String(built.ending).slice(0, 14)} / 強い演出: ${built.strongFx ? "可" : "なし"} / 隠し味: ${built.crafts.length ? built.crafts.join(", ") : "なし"}`);
-            const raw = await callGemini(apiKey, built.prompt, chosenModel);
+            const onSwitch = () => setStatus("……混線しています。別の周波数を、探しています……", "tuning");
+            const raw = await callGemini(apiKey, built.prompt, chosenModel, { onSwitch });
+            const writerModel = callGemini.lastModel;
             let story = parseGenerated(raw, anchors);
             // 推敲(2026-10): 編集者AIが怖さの観点で添削して書き直す。失敗・異常時は初稿を使う
             let draftLines = null, refined = false;
             const textCount = (ls) => ls.filter(l => l && !String(l).startsWith("[")).length;
-            if (window.ImakokoSettings && ImakokoSettings.refineEnabled() && textCount(story.lines) >= 8) {
+            const issues = draftIssues(story.lines, anchors, built);
+            Logger.info("初稿の点検", issues.length ? issues.join(" / ") : "問題なし→推敲を省略");
+            if (window.ImakokoSettings && ImakokoSettings.refineEnabled() && issues.length && textCount(story.lines) >= 8) {
                 try {
                     setStatus("……語りを、研ぎ澄ましています……", "tuning");
-                    const raw2 = await callGemini(apiKey, buildRefinePrompt(raw, anchors, { weather }), chosenModel);
+                    const raw2 = await callGemini(apiKey, buildRefinePrompt(raw, anchors, { weather, issues }), writerModel, { onSwitch });
                     const story2 = parseGenerated(raw2, anchors);
                     if (/\[STORY\]/.test(raw2) && textCount(story2.lines) >= 20) {
                         draftLines = sanitizeStoryLines(story.lines).lines;   // 比較用に初稿も残す
@@ -1387,7 +1554,9 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
             const pin = {
                 id: "pin_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
                 createdAt: new Date().toISOString(),
-                model: chosenModel || "auto",
+                model: writerModel || chosenModel || "auto",   // 実際に書いたモデル
+                cardId: card ? card.cardId : "",               // 使ったいわくカード(2026-12-25)
+                issues,                                        // 初稿の点検結果
                 skeleton: built.skeleton,   // 使った話の骨格(評価集計で弱い骨格を炙り出す)
                 crafts: built.crafts,       // 渡した怪談師の技(2026-10。★評価と突き合わせて効き目を見る)
                 teller: built.teller, life: built.life,   // 話を聞いた相手・身近な場面(2026-10-10。★評価と突き合わせる)
@@ -1456,5 +1625,5 @@ if (typeof document !== "undefined") document.addEventListener("DOMContentLoaded
 
 // Node(サンプル生成ハーネス)から関数を再利用するためのexport。ブラウザでは無害。
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = { validateSoundTags, buildPrompt, pickVariety, skeletonWeights, seasonOf, buildRefinePrompt, timeBand, distanceLabel, callGemini, parseGenerated, sanitizeStoryLines, capGimmicks };
+    module.exports = { cardToAnchor, draftIssues, kanToNum, validateSoundTags, buildPrompt, pickVariety, skeletonWeights, seasonOf, buildRefinePrompt, timeBand, distanceLabel, callGemini, parseGenerated, sanitizeStoryLines, capGimmicks };
 }

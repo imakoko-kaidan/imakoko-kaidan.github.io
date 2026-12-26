@@ -52,7 +52,7 @@
         if (!box) return;
         const records = (anchors || [])
             .filter(a => a && (a.title || a.text))
-            .map(a => ({ title: a.title || "", text: teaser(a.text), source: a.source || "", d: dist(a.distM) }))
+            .map(a => ({ title: a.title || "", text: teaser(a.credit || a.text), source: a.source || "", d: dist(a.distM) }))
             .filter(r => r.title || r.text);
         const trivia = shuffle(window.ImakokoTrivia || []);
         const place = placeLabel ? `この場所　${placeLabel}付近の` : "この場所の";   // textContentで入れるのでエスケープ不要
