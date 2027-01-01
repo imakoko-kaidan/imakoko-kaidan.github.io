@@ -80,10 +80,23 @@ function markQuotaDone(keyTail, model) {
     } catch (e) { /* 覚えられなくても動作に影響なし */ }
 }
 
+// 無料枠のキーかどうか（2026-12-30）。上限エラーに「FreeTier」と書かれていたキーだけを7日間「無料」と覚える。
+// 分からないキーは有料とみなし、同時に頼まない（二重の課金を防ぐ）
+const FREE_KEY = "imakoko_free_key";
+function isFreeKey(keyTail) {
+    try {
+        const o = JSON.parse(localStorage.getItem(FREE_KEY) || "{}");
+        return o.key === keyTail && Date.now() - o.at < 7 * 86400000;
+    } catch (e) { return false; }
+}
+function markFreeKey(keyTail) {
+    try { localStorage.setItem(FREE_KEY, JSON.stringify({ key: keyTail, at: Date.now() })); } catch (e) { /* 覚えられなければ有料とみなすだけ */ }
+}
+
 /**
  * 話を書かせる（2026-12-25）。
  *  - 失敗（混雑503・上限429など）したら、待たずに次のモデルへ
- *  - 35秒たっても返事が無ければ、待ちながら次のモデルにも頼み、先に書けたほうを使う（残りは取り消す）
+ *  - 無料枠と確認できたキーだけ: 35秒たっても返事が無ければ、待ちながら次のモデルにも頼み、先に書けたほうを使う（残りは取り消す）
  *  - 一巡して全部だめなら、少し待ってもう一巡。全体で約3分で諦める
  * opts.onSwitch(次のモデル名): 切り替えの瞬間に呼ぶ。使ったモデルは callGemini.lastModel に残る。
  */
@@ -148,7 +161,7 @@ async function callGemini(apiKey, prompt, preferredModel, opts) {
                 let wake; const pause = new Promise(r => { wake = setTimeout(() => r(null), Math.min(left, queue.length ? o.hedgeMs : left)); });
                 const got = await Promise.race([pause, ...[...flying.values()].map(f => f.p)]);
                 clearTimeout(wake);
-                if (!got) { flying.hedge = true; continue; }        // 返事が遅い → 次のモデルにも頼む
+                if (!got) { flying.hedge = isFreeKey(keyTail); continue; }   // 返事が遅い → 無料のキーなら次のモデルにも頼む。それ以外は待つ
                 flying.delete(got.model);
                 if (got.text) { callGemini.lastModel = got.model; return got.text; }
                 const e = got.err; lastErr = e;
@@ -156,6 +169,7 @@ async function callGemini(apiKey, prompt, preferredModel, opts) {
                 if (/API_KEY_INVALID|API key not valid|API key expired/i.test(String(e.body || e.message))) {
                     throw new Error("APIキーが無効です。設定欄のキーを確認してください。");
                 }
+                if (e.status === 429 && /FreeTier/i.test(e.body || "")) markFreeKey(keyTail);
                 if (e.status === 429 && /PerDay/i.test(e.body || "")) { dead.add(got.model); markQuotaDone(keyTail, got.model); }
                 else if (e.status === 404 || e.status === 400 || e.status === 403) dead.add(got.model);   // このキーでは使えないモデル
                 flying.hedge = true;                                // 失敗 → すぐ次へ
